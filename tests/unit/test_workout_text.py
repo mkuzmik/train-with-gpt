@@ -1,8 +1,9 @@
-"""Structured cycling steps -> intervals.icu workout text, and parsed steps -> lines."""
+"""Structured ride and run steps -> intervals.icu workout text, and parsed steps -> lines."""
 
 import pytest
 
 from train_with_gpt.workout_text import (
+    RUN,
     WorkoutError,
     build_description,
     format_duration,
@@ -60,7 +61,13 @@ def test_empty_notes_are_left_out():
 @pytest.mark.parametrize("steps, message", [
     ([], "steps must be a non-empty list"),
     ("10m 200w", "steps must be a non-empty list"),
-    ([{"watts": 200}], "steps[0]: duration_seconds must be a whole number"),
+    ([{"watts": 200}], "steps[0]: give exactly one of duration_seconds or distance_meters"),
+    ([{"duration_seconds": 60, "distance_meters": 400, "watts": 200}], "give exactly one of"),
+    ([{"distance_meters": 0, "watts": 200}], "distance_meters must be a whole number from 1 to 100000"),
+    ([{"distance_meters": 100_001, "watts": 200}], "distance_meters must be a whole number from 1 to 100000"),
+    ([{"duration_seconds": 60, "pace_seconds_per_km": 300}], "pace_seconds_per_km is for runs; a ride step takes fixed watts"),
+    ([{"duration_seconds": 60, "percent_ftp": 90}], "percent_ftp looks like a relative target; only absolute watts"),
+    ([{"duration_seconds": 60, "power_zone": 2}], "looks like a relative target"),
     ([{"duration_seconds": 0, "watts": 200}], "duration_seconds must be a whole number from 1"),
     ([{"duration_seconds": 60.5, "watts": 200}], "duration_seconds must be a whole number"),
     ([{"duration_seconds": True, "watts": 200}], "duration_seconds must be a whole number"),
@@ -94,6 +101,7 @@ def test_invalid_steps_are_refused_with_a_clear_message(steps, message):
 
 @pytest.mark.parametrize("label", [
     "Press lap when ready", "PRESS LAP", "Ramp up", "Freeride", "Easy pace", "Low HR", "Hold rpm",
+    "Last km", "Final mtr",
 ])
 def test_labels_with_workout_builder_keywords_are_refused(label):
     """intervals.icu reads these anywhere in a step: 'press lap' makes the step wait for the
@@ -154,4 +162,135 @@ def test_fixed_watts_read_back_as_one_value_not_a_range():
         "   - 5m 220 W",
         "   - 5m 200-240 W",
         "   - 10m ramp 120-200 W",
+    ]
+
+
+# --- runs and distances ---------------------------------------------------------
+
+@pytest.mark.parametrize("meters, text", [(800, "800mtr"), (1500, "1500mtr"), (5000, "5km"), (42000, "42km")])
+def test_distances_use_workout_builder_units(meters, text):
+    """'m' means minutes in the workout builder, so metres are written 'mtr'."""
+    lines, total = render_steps([{"distance_meters": meters, "watts": 200}])
+    assert lines == [f"- {text} 200w"]
+    assert total == 0
+
+
+def test_renders_a_run_with_pace_ranges_distances_and_repeats():
+    steps = [
+        {"duration_seconds": 900, "pace_fast_seconds_per_km": 340, "pace_slow_seconds_per_km": 360, "label": "Warmup"},
+        {"repeat": 6, "steps": [
+            {"distance_meters": 800, "pace_fast_seconds_per_km": 245, "pace_slow_seconds_per_km": 250},
+            {"distance_meters": 400, "pace_fast_seconds_per_km": 360, "pace_slow_seconds_per_km": 390},
+        ]},
+        {"duration_seconds": 600, "pace_seconds_per_km": 360},
+        {"distance_meters": 2000, "pace_seconds_per_km": 600},
+    ]
+
+    lines, total = render_steps(steps, RUN)
+
+    assert lines == [
+        "- Warmup 15m 5:40/km-6:00/km Pace",
+        "",
+        "6x",
+        "- 800mtr 4:05/km-4:10/km Pace",
+        "- 400mtr 6:00/km-6:30/km Pace",
+        "",
+        "- 10m 6:00/km Pace",
+        "- 2km 10:00/km Pace",
+    ]
+    assert total == 900 + 600  # distance steps have no fixed duration
+
+
+@pytest.mark.parametrize("step, message", [
+    ({"duration_seconds": 60}, "give a pace target"),
+    ({"duration_seconds": 60, "pace_fast_seconds_per_km": 250}, "give a pace target"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 119}, "pace_seconds_per_km must be a whole number from 120 to 900"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 901}, "from 120 to 900"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 300, "pace_fast_seconds_per_km": 250,
+      "pace_slow_seconds_per_km": 260}, "not both"),
+    ({"duration_seconds": 60, "pace_fast_seconds_per_km": 260, "pace_slow_seconds_per_km": 250},
+     "pace_fast_seconds_per_km must be below pace_slow_seconds_per_km"),
+    ({"duration_seconds": 60, "watts": 250}, "watts is for rides; a run step takes a fixed pace"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 300, "cadence": 180}, "cadence is for rides"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 300, "ramp": True}, "ramp is for rides"),
+    ({"duration_seconds": 60, "threshold_pace_percent": 95}, "looks like a relative target; only absolute pace"),
+    ({"duration_seconds": 60, "hr_bpm": 150}, "looks like a relative target"),
+    ({"distance_meters": 50_001, "pace_seconds_per_km": 300}, "distance_meters must be a whole number from 1 to 50000"),
+    ({"duration_seconds": 60, "pace_seconds_per_km": 300, "label": "Easy pace"}, "reserved"),
+])
+def test_invalid_run_steps_are_refused(step, message):
+    with pytest.raises(WorkoutError) as error:
+        render_steps([step], RUN)
+    assert message in str(error.value)
+
+
+def test_reads_back_distances_and_resolved_pace_as_minutes_per_km():
+    # Pace resolved to m/s with resolve=true (`_pace`), per the API spec.
+    doc = {"steps": [
+        {"distance": 5000, "pace": {"value": 300, "units": "secs/km"}, "_pace": {"value": 1000 / 300}},
+        {"reps": 6, "steps": [
+            {"distance": 800, "_pace": {"start": 1000 / 250, "end": 1000 / 245}},
+            {"distance": 400.0, "_pace": {"start": 1000 / 390, "end": 1000 / 360}},
+        ]},
+        {"duration": 600, "_pace": {"value": 1000 / 360, "start": 1000 / 360, "end": 1000 / 360}},
+        {"duration": 600, "_pace": {"start": 1000 / 600, "end": 1000 / 590}},
+    ]}
+
+    assert format_workout_doc(doc) == [
+        "   - 5 km 5:00/km",
+        "   6x",
+        "     - 800 m 4:05-4:10/km",
+        "     - 400 m 6:00-6:30/km",
+        "   - 10m 6:00/km",
+        "   - 10m 9:50-10:00/km",
+    ]
+
+
+def test_unresolved_relative_pace_reads_back_as_before():
+    doc = {"steps": [{"duration": 600, "pace": {"start": 80, "end": 90, "units": "%pace"}}]}
+    assert format_workout_doc(doc) == ["   - 10m 80-90% pace"]
+
+
+def test_distance_steps_show_their_distance_not_the_estimated_duration():
+    """intervals.icu adds an estimated duration to distance steps (and an estimated
+    `_distance` to timed ones); the step's own length is what was planned."""
+    doc = {"steps": [
+        {"duration": 600, "_distance": 1818.1818, "pace": {"value": 330, "units": "secs/km"}},
+        {"reps": 6, "duration": 1188, "distance": 4800.0, "steps": [
+            {"duration": 198, "distance": 800.0, "pace": {"start": 245, "end": 250, "units": "secs/km"},
+             "_pace": {"value": 4.040816, "start": 4.0, "end": 4.081633}},
+        ]},
+        {"duration": 600, "distance": 5000.0, "power": {"start": 200, "end": 220, "units": "w"}},
+    ]}
+
+    assert format_workout_doc(doc) == [
+        "   - 10m 5:30/km",
+        "   6x",
+        "     - 800 m 4:05-4:10/km",
+        "   - 5 km 200-220 W",
+    ]
+
+
+def test_fixed_targets_resolved_with_a_tolerance_band_read_back_as_the_fixed_value():
+    """With resolve=true, intervals.icu puts a band of a few percent around a fixed
+    target in `start`/`end`. Only a planned range or zone reads back as a range."""
+    doc = {"steps": [
+        {"duration": 600, "pace": {"value": 300, "units": "secs/km"},
+         "_pace": {"value": 3.3333333, "start": 3.25, "end": 3.4166667}},
+        {"duration": 600, "pace": {"value": 90, "units": "%pace"},
+         "_pace": {"value": 1000 / 320, "start": 3.05, "end": 3.2}},
+        {"duration": 600, "pace": {"value": 2, "units": "pace_zone"},
+         "_pace": {"value": 1000 / 350, "start": 1000 / 360, "end": 1000 / 340}},
+        {"duration": 600, "power": {"value": 150, "units": "w"},
+         "_power": {"value": 150.0, "start": 146.0, "end": 154.0}},
+        {"duration": 600, "power": {"value": 2, "units": "power_zone"},
+         "_power": {"value": 150.0, "start": 130.0, "end": 170.0}},
+    ]}
+
+    assert format_workout_doc(doc) == [
+        "   - 10m 5:00/km",
+        "   - 10m 5:20/km",
+        "   - 10m 5:40-6:00/km",
+        "   - 10m 150 W",
+        "   - 10m 130-170 W",
     ]

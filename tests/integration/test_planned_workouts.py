@@ -105,6 +105,30 @@ async def test_personal_server_validates_steps_against_the_schema(http_mock, int
     assert not created.called
 
 
+async def test_personal_server_plans_a_run_and_a_gym_session(http_mock, intervals_api_key):
+    """The schema takes distance steps with pace, and a gym session with no steps."""
+    created = http_mock.post(EVENTS).mock(side_effect=lambda request: Response(
+        200, json=_event(**json.loads(request.content), workout_doc=None)))
+    run = {"date": "2030-03-05", "name": "Tempo", "sport": "Run", "add_another": True, "steps": [
+        {"distance_meters": 2000, "pace_seconds_per_km": 360},
+        {"repeat": 3, "steps": [{"duration_seconds": 300, "pace_fast_seconds_per_km": 270,
+                                 "pace_slow_seconds_per_km": 275}]},
+    ]}
+    gym = {"date": "2030-03-05", "name": "Strength", "sport": "WeightTraining", "add_another": True,
+           "notes": "1. Squat 5×5\n2. Press 3×8", "planned_duration_minutes": 50}
+
+    async with create_connected_server_and_client_session(mcp_server) as session:
+        run_result = _text(await session.call_tool("plan_workout", run))
+        gym_result = _text(await session.call_tool("plan_workout", gym))
+
+    assert "✅ Planned" in run_result and "✅ Planned" in gym_result
+    run_body, gym_body = (json.loads(call.request.content) for call in created.calls)
+    assert run_body["description"] == "- 2km 6:00/km Pace\n\n3x\n- 5m 4:30/km-4:35/km Pace"
+    assert (run_body["type"], run_body["indoor"], run_body["target"]) == ("Run", False, "PACE")
+    assert gym_body["description"] == "1. Squat 5×5\n2. Press 3×8"
+    assert gym_body["moving_time"] == 3000
+
+
 def test_hosted_users_are_offered_the_planning_tools(login):
     names = {tool["name"] for tool in login(9).list_tools()}
     assert set(PLANNED_WORKOUT_TOOLS) <= names
@@ -130,7 +154,9 @@ def test_hosted_users_plan_on_their_own_calendar_with_their_own_key(login, http_
     assert "✅ Planned on intervals.icu" in planned
     assert read == "No planned workouts for 2030-03-05."
     assert _basic_auth_key(created.calls.last.request) == "first-users-key"
-    assert [_basic_auth_key(call.request) for call in listed.calls] == ["first-users-key", "second-users-key"]
+    # The first user's day check and read-back, then the second user's read.
+    assert [_basic_auth_key(call.request) for call in listed.calls] == [
+        "first-users-key", "first-users-key", "second-users-key"]
 
 
 @pytest.mark.intervals_login_step
