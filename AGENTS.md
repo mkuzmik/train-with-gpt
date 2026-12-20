@@ -93,6 +93,11 @@ walkthrough of every detail.
 
 ### Review loop (poll → evaluate → fix)
 
+As soon as you open a PR (draft or not), start watching it for comments,
+reviews and CI without asking the maintainer first (e.g. in a Claude Code
+cloud session, subscribe to the PR's activity), and handle what arrives as
+below.
+
 After pushing a PR that's ready for review:
 
 1. **Never request or re-request a Copilot review yourself**; the maintainer
