@@ -249,3 +249,48 @@ def test_reads_back_distances_and_resolved_pace_as_minutes_per_km():
 def test_unresolved_relative_pace_reads_back_as_before():
     doc = {"steps": [{"duration": 600, "pace": {"start": 80, "end": 90, "units": "%pace"}}]}
     assert format_workout_doc(doc) == ["   - 10m 80-90% pace"]
+
+
+def test_distance_steps_show_their_distance_not_the_estimated_duration():
+    """intervals.icu adds an estimated duration to distance steps (and an estimated
+    `_distance` to timed ones); the step's own length is what was planned."""
+    doc = {"steps": [
+        {"duration": 600, "_distance": 1818.1818, "pace": {"value": 330, "units": "secs/km"}},
+        {"reps": 6, "duration": 1188, "distance": 4800.0, "steps": [
+            {"duration": 198, "distance": 800.0, "pace": {"start": 245, "end": 250, "units": "secs/km"},
+             "_pace": {"value": 4.040816, "start": 4.0, "end": 4.081633}},
+        ]},
+        {"duration": 600, "distance": 5000.0, "power": {"start": 200, "end": 220, "units": "w"}},
+    ]}
+
+    assert format_workout_doc(doc) == [
+        "   - 10m 5:30/km",
+        "   6x",
+        "     - 800 m 4:05-4:10/km",
+        "   - 5 km 200-220 W",
+    ]
+
+
+def test_fixed_targets_resolved_with_a_tolerance_band_read_back_as_the_fixed_value():
+    """With resolve=true, intervals.icu puts a band of a few percent around a fixed
+    target in `start`/`end`. Only a planned range or zone reads back as a range."""
+    doc = {"steps": [
+        {"duration": 600, "pace": {"value": 300, "units": "secs/km"},
+         "_pace": {"value": 3.3333333, "start": 3.25, "end": 3.4166667}},
+        {"duration": 600, "pace": {"value": 90, "units": "%pace"},
+         "_pace": {"value": 1000 / 320, "start": 3.05, "end": 3.2}},
+        {"duration": 600, "pace": {"value": 2, "units": "pace_zone"},
+         "_pace": {"value": 1000 / 350, "start": 1000 / 360, "end": 1000 / 340}},
+        {"duration": 600, "power": {"value": 150, "units": "w"},
+         "_power": {"value": 150.0, "start": 146.0, "end": 154.0}},
+        {"duration": 600, "power": {"value": 2, "units": "power_zone"},
+         "_power": {"value": 150.0, "start": 130.0, "end": 170.0}},
+    ]}
+
+    assert format_workout_doc(doc) == [
+        "   - 10m 5:00/km",
+        "   - 10m 5:20/km",
+        "   - 10m 5:40-6:00/km",
+        "   - 10m 150 W",
+        "   - 10m 130-170 W",
+    ]

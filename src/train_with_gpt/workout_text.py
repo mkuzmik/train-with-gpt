@@ -358,6 +358,32 @@ def _distance_text(meters: Any) -> str:
     return f"{_number(meters)} m"
 
 
+def _resolved(step: dict, kind: str) -> Any:
+    """A step's target resolved by intervals.icu (resolve=true). Around a fixed
+    target it returns a band of a few percent as start/end; drop that band, so
+    only a planned range, ramp or zone reads back as a range."""
+    planned, resolved = step.get(kind), step.get(f"_{kind}")
+    if not isinstance(planned, dict) or not isinstance(resolved, dict):
+        return resolved
+    is_fixed = (planned.get("value") is not None and planned.get("start") is None
+                and "zone" not in str(planned.get("units") or ""))
+    if is_fixed and resolved.get("value") is not None:
+        return {"value": resolved["value"]}
+    return resolved
+
+
+def _native_pace(target: Any) -> Optional[str]:
+    """A pace stored in seconds per km as m:ss/km, when it isn't resolved."""
+    if not isinstance(target, dict) or target.get("units") != "secs/km":
+        return None
+    paces = [target.get(k) for k in ("start", "end")]
+    if None in paces:
+        paces = [target.get("value")]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in paces):
+        return None
+    return _resolved_pace({"start": 1000 / paces[0], "end": 1000 / paces[-1]})
+
+
 def _resolved_pace(target: Any) -> Optional[str]:
     """A pace resolved to m/s (resolve=true) as m:ss/km, faster end first."""
     if not isinstance(target, dict):
@@ -377,23 +403,25 @@ def _step_text(step: dict) -> str:
     parts = []
     if step.get("text"):
         parts.append(str(step["text"]).strip())
-    if step.get("duration") is not None:
-        parts.append(format_duration(step["duration"]))
-    elif step.get("distance") is not None:
+    # A distance step also has a duration, estimated by intervals.icu.
+    if step.get("distance"):
         parts.append(_distance_text(step["distance"]))
+    elif step.get("duration") is not None:
+        parts.append(format_duration(step["duration"]))
     if step.get("freeride"):
         parts.append("free ride")
     else:
         # `_power` is present with resolve=true: the target converted to watts.
         ramp = bool(step.get("ramp"))
-        power = _target(step.get("_power"), "w", ramp) or _target(step.get("power"), ramp=ramp)
+        power = _target(_resolved(step, "power"), "w", ramp) or _target(step.get("power"), ramp=ramp)
         if power:
             parts.append(("ramp " if ramp else "") + power)
         hr = _target(step.get("hr"))
         if hr:
             parts.append(hr)
         # `_pace` is present with resolve=true: the target converted to m/s.
-        pace = _resolved_pace(step.get("_pace")) or _target(step.get("pace"))
+        pace = (_resolved_pace(_resolved(step, "pace")) or _native_pace(step.get("pace"))
+                or _target(step.get("pace")))
         if pace:
             parts.append(pace)
     cadence = _target(step.get("cadence"), "rpm")
