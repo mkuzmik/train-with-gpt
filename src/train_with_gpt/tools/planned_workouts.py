@@ -93,7 +93,7 @@ _STEP_PROPERTIES = {
     "label": {"type": "string",
               "description": ("Optional short cue shown on the step, e.g. 'Warmup'. Letters only, no digits, and "
                               "no workout words intervals.icu acts on: press lap, ramp, freeride, pace, HR, "
-                              "LTHR, MMP, rpm.")},
+                              "LTHR, MMP, rpm, km, mtr.")},
 }
 _STEP_SCHEMA = {
     "type": "object",
@@ -521,6 +521,8 @@ async def update_planned_workout_handler(arguments: dict, intervals) -> list[Tex
             }
             if current.get("indoor") is not None:
                 update["indoor"] = current["indoor"]
+            if current.get("target") is not None:
+                update["target"] = current["target"]  # never changed here
             if is_gym:
                 # Not worked out from steps, so send them back as well, changed or not.
                 planned_time = minutes * 60 if minutes is not None else current.get("moving_time")

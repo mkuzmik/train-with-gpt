@@ -411,7 +411,7 @@ async def test_update_replaces_a_runs_steps_with_pace_and_keeps_its_target(inter
         {"distance_meters": 8000, "pace_fast_seconds_per_km": 330, "pace_slow_seconds_per_km": 345}]}, intervals)
 
     assert json.loads(updated.calls.last.request.content) == {
-        "category": "WORKOUT", "type": "Run", "indoor": False, "name": "Threshold triples",
+        "category": "WORKOUT", "type": "Run", "indoor": False, "target": "HR", "name": "Threshold triples",
         "start_date_local": "2030-03-05T00:00:00", "description": "- 8km 5:30/km-5:45/km Pace",
     }
 

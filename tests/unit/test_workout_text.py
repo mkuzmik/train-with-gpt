@@ -101,6 +101,7 @@ def test_invalid_steps_are_refused_with_a_clear_message(steps, message):
 
 @pytest.mark.parametrize("label", [
     "Press lap when ready", "PRESS LAP", "Ramp up", "Freeride", "Easy pace", "Low HR", "Hold rpm",
+    "Last km", "Final mtr",
 ])
 def test_labels_with_workout_builder_keywords_are_refused(label):
     """intervals.icu reads these anywhere in a step: 'press lap' makes the step wait for the

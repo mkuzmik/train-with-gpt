@@ -36,9 +36,10 @@ MAX_STEP_METERS = {"Ride": 100_000, "Run": 50_000}
 _LABEL_RE = re.compile(r"^[^\W\d_](?:[^\W\d_]|[ '&/(),.!?-])*$")
 # Workout-builder keywords intervals.icu reads anywhere in a step, so a label
 # containing one would change the step: "press lap" makes it last until the lap
-# button is pressed (Garmin), the others change or switch off the target.
+# button is pressed (Garmin), the others change or switch off the target, and
+# a distance unit could be read with the step's distance.
 _RESERVED_LABEL_RE = re.compile(
-    r"\b(press\s+lap|ramp|free\s*ride|pace|hr|lthr|mmp|rpm)\b", re.IGNORECASE
+    r"\b(press\s+lap|ramp|free\s*ride|pace|hr|lthr|mmp|rpm|km|mtr)\b", re.IGNORECASE
 )
 # A notes line that intervals.icu would read as a step or a repeat header.
 _STEP_LINE_RE = re.compile(r"^\s*-")
