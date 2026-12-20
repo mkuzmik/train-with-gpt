@@ -339,6 +339,26 @@ async def test_get_lists_a_range_sorted_by_date(intervals, http_mock):
     assert output.index("Earlier") < output.index("Later")
 
 
+@pytest.mark.parametrize("parsed, shown", [
+    ("- Warmup 10m 5:30/km Pace", None),
+    ("3x\n- 5m 260w\n- 3m 140w", None),
+    ("Stay relaxed.\nDrink early.", "Stay relaxed.\nDrink early."),
+    ("Stay relaxed.\n- Warmup 10m 5:30/km Pace", "Stay relaxed.\n- Warmup 10m 5:30/km Pace"),
+])
+async def test_steps_returned_as_the_description_are_not_shown_as_notes(intervals, http_mock, parsed, shown):
+    """Without notes, intervals.icu returns the steps above a repeat block as the description."""
+    http_mock.get(EVENTS).mock(return_value=Response(200, json=[saved_event(
+        workout_doc={**PARSED_DOC, "description": parsed})]))
+
+    output = text_of(await get_planned_workouts_handler({"start_date": "2030-03-05"}, intervals))
+
+    if shown is None:
+        assert "Notes:" not in output
+    else:
+        assert f"Notes: {shown}" in output
+    assert "Steps:" in output
+
+
 async def test_get_defaults_to_a_single_day_and_says_when_empty(intervals, http_mock):
     listed = http_mock.get(EVENTS).mock(return_value=Response(200, json=[]))
 

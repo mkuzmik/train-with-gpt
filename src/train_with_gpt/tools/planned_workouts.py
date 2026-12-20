@@ -37,6 +37,7 @@ from ..workout_text import (
     format_duration,
     format_workout_doc,
     has_steps,
+    is_only_steps,
 )
 
 PLANNED_WORKOUT_TOOLS = ("plan_workout", "get_planned_workouts", "update_planned_workout")
@@ -306,7 +307,7 @@ def format_event(event: dict) -> str:
             lines.append("   Notes:")
             lines += ["     " + line for line in notes.splitlines()]
         return "\n".join(lines)
-    if notes:
+    if notes and not is_only_steps(str(notes)):
         notes = str(notes).strip()
         lines.append("   Notes: " + (notes if len(notes) <= 300 else notes[:300] + "…"))
     steps = format_workout_doc(doc)

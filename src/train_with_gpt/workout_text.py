@@ -447,6 +447,14 @@ def format_workout_doc(doc: Any, indent: str = "   ") -> list[str]:
     return lines
 
 
+def is_only_steps(text: str) -> bool:
+    """True if every line is a step or a repeat header. Without notes, intervals.icu
+    returns the steps above a repeat block as the workout's description."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(
+        _STEP_LINE_RE.match(line) or re.fullmatch(r"\s*\d+\s*x\s*", line, re.IGNORECASE) for line in lines)
+
+
 def has_steps(event: dict) -> bool:
     doc = event.get("workout_doc")
     return bool(isinstance(doc, dict) and doc.get("steps"))
