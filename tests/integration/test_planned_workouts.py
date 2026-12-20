@@ -154,7 +154,9 @@ def test_hosted_users_plan_on_their_own_calendar_with_their_own_key(login, http_
     assert "✅ Planned on intervals.icu" in planned
     assert read == "No planned workouts for 2030-03-05."
     assert _basic_auth_key(created.calls.last.request) == "first-users-key"
-    assert [_basic_auth_key(call.request) for call in listed.calls] == ["first-users-key", "second-users-key"]
+    # The first user's day check and read-back, then the second user's read.
+    assert [_basic_auth_key(call.request) for call in listed.calls] == [
+        "first-users-key", "first-users-key", "second-users-key"]
 
 
 @pytest.mark.intervals_login_step

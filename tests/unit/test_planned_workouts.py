@@ -120,6 +120,52 @@ async def test_plan_a_run_with_distance_steps_and_pace(intervals, http_mock):
     assert "6x\n     - 800 m 4:05-4:10/km" in output
 
 
+async def test_plan_reads_the_new_workout_back_resolved(intervals, http_mock):
+    """POST answers with the workout unresolved (no `_pace`), so it's read back with resolve=true,
+    as get_planned_workouts does, to show pace as m:ss/km."""
+    native = {"steps": [{"duration": 600, "pace": {"value": 300, "units": "secs/km"}}]}
+    resolved = {"steps": [{"duration": 600, "pace": {"value": 300, "units": "secs/km"}, "_pace": {"value": 1000 / 300}}]}
+    listed = http_mock.get(EVENTS).mock(side_effect=[
+        Response(200, json=[]),
+        Response(200, json=[saved_event(id=6, name="Other"), saved_event(type="Run", workout_doc=resolved)]),
+    ])
+    http_mock.post(EVENTS).mock(return_value=Response(200, json=saved_event(type="Run", workout_doc=native)))
+
+    output = text_of(await plan_workout_handler({"date": "2030-03-05", "name": "x", "sport": "Run",
+                                                 "steps": [{"duration_seconds": 600, "pace_seconds_per_km": 300}]},
+                                                intervals))
+
+    assert listed.call_count == 2
+    assert dict(listed.calls.last.request.url.params)["resolve"] == "true"
+    assert "- 10m 5:00/km" in output and "secs/km" not in output
+    assert "Other" not in output
+
+
+async def test_plan_falls_back_to_the_saved_workout_if_reading_back_fails(intervals, http_mock):
+    http_mock.get(EVENTS).mock(side_effect=[Response(200, json=[]), Response(500)])
+    http_mock.post(EVENTS).mock(return_value=Response(200, json=saved_event()))
+
+    output = text_of(await plan_workout_handler(
+        {"date": "2030-03-05", "name": "x", "steps": STEPS}, intervals))
+
+    assert "✅ Planned on intervals.icu" in output and "🆔 7" in output
+
+
+async def test_update_reads_the_workout_back_resolved_on_its_new_date(intervals, http_mock):
+    resolved = {"steps": [{"distance": 5000, "_pace": {"value": 1000 / 330}}]}
+    http_mock.get(EVENT_7).mock(return_value=Response(200, json=saved_event(type="Run")))
+    http_mock.put(EVENT_7).mock(return_value=Response(200, json=saved_event(
+        type="Run", start_date_local="2030-03-06T00:00:00", workout_doc={"steps": [{"distance": 5000}]})))
+    listed = http_mock.get(EVENTS).mock(return_value=Response(200, json=[saved_event(
+        type="Run", start_date_local="2030-03-06T00:00:00", workout_doc=resolved)]))
+
+    output = text_of(await update_planned_workout_handler({"workout_id": 7, "date": "2030-03-06", "steps": [
+        {"distance_meters": 5000, "pace_seconds_per_km": 330}]}, intervals))
+
+    assert listed.calls.last.request.url.params["oldest"] == "2030-03-06"
+    assert "- 5 km 5:30/km" in output
+
+
 @pytest.mark.parametrize("sport, indoor", [("Run", True), ("Ride", False)])
 async def test_plan_indoor_can_be_set_for_rides_and_runs(intervals, http_mock, sport, indoor):
     created = http_mock.post(EVENTS).mock(return_value=Response(200, json=saved_event()))
@@ -185,7 +231,7 @@ async def test_plan_with_add_another_skips_the_check(intervals, http_mock):
     output = text_of(await plan_workout_handler(
         {"date": "2030-03-05", "name": "Second", "steps": STEPS, "add_another": True}, intervals))
 
-    assert not listed.called
+    assert listed.call_count == 1  # only the read-back after creating, no duplicate check
     assert created.called
     assert "🆔 8" in output
 

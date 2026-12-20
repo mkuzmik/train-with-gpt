@@ -338,6 +338,19 @@ def _unparsed_warning(event: dict) -> str:
     return warning
 
 
+async def _read_back(intervals, saved: dict) -> dict:
+    """The saved workout as get_planned_workouts shows it. POST and PUT answer
+    unresolved (no watts or m/s for targets), so read its day again with
+    resolve=true; keep the saved copy if that fails or doesn't find it."""
+    try:
+        for event in await intervals.list_events(_event_date(saved), _event_date(saved)):
+            if event.get("id") == saved.get("id"):
+                return event
+    except Exception as e:
+        print(f"Reading back a planned workout failed: {type(e).__name__}", file=sys.stderr)
+    return saved
+
+
 def _optional_int(value: Any, low: int, high: int, field: str) -> Optional[int]:
     if value is None:
         return None
@@ -451,6 +464,7 @@ async def plan_workout_handler(arguments: dict, intervals) -> list[TextContent]:
                     "⚠️ intervals.icu didn't answer in time, so the workout may or may not have been created. "
                     f"Check with get_planned_workouts for {date} before trying again."
                 )
+            saved = await _read_back(intervals, saved)
         return _text(f"✅ Planned on intervals.icu:\n\n{format_event(saved)}{_unparsed_warning(saved)}")
     except Exception as e:
         return _error(e, "planning the workout")
@@ -535,6 +549,7 @@ async def update_planned_workout_handler(arguments: dict, intervals) -> list[Tex
             saved = await intervals.update_event(workout_id, update)
             if saved is None:
                 return _text(f"❌ No planned workout with id {workout_id}. Find it with get_planned_workouts.")
+            saved = await _read_back(intervals, saved)
         warning = _unparsed_warning(saved) if steps is not None else ""
         return _text(f"✅ Updated on intervals.icu:\n\n{format_event(saved)}{warning}")
     except Exception as e:
