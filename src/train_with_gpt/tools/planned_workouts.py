@@ -1,4 +1,5 @@
-"""Planned indoor cycling workouts on the intervals.icu calendar (issue #57).
+"""Planned workouts on the intervals.icu calendar: rides (watts), runs (pace)
+and free-text gym sessions (issues #57 and #63).
 
 plan_workout, get_planned_workouts and update_planned_workout. Personal
 installs use the configured key; hosted users their own connected key (the
@@ -19,14 +20,20 @@ from ..workout_text import (
     MAX_CADENCE,
     MAX_NAME_LENGTH,
     MAX_NOTES_LENGTH,
+    MAX_PACE,
     MAX_REPEAT,
+    MAX_STEP_METERS,
     MAX_STEP_SECONDS,
     MAX_WATTS,
     MIN_CADENCE,
+    MIN_PACE,
     MIN_REPEAT,
+    RIDE,
+    RUN,
     WorkoutError,
     build_description,
     check_name,
+    check_notes,
     format_duration,
     format_workout_doc,
     has_steps,
@@ -44,17 +51,26 @@ INTERVALS_NOT_OFFERED_MESSAGE = (
     "intervals.icu calendar here."
 )
 MAX_RANGE_DAYS = 31
-CYCLING_TYPES = ("Ride", "VirtualRide")
-# What plan_workout creates. `indoor` marks a turbo session; Ride keeps the
-# athlete's cycling FTP and zones for load and %FTP.
-NEW_WORKOUT = {"category": "WORKOUT", "type": "Ride", "indoor": True}
+GYM = "WeightTraining"
+SPORTS = (RIDE, RUN, GYM)
+# Which steps an existing workout's sport takes when they're replaced.
+STEP_SPORTS = {"Ride": RIDE, "VirtualRide": RIDE, "Run": RUN, "VirtualRun": RUN}
+# `indoor` marks a turbo (Ride) or treadmill (Run) session. Ride and Run keep
+# the athlete's own FTP, threshold pace and zones for load.
+DEFAULT_INDOOR = {RIDE: True, RUN: False}
+MAX_PLANNED_MINUTES = 8 * 60
+MAX_PLANNED_LOAD = 1000
 
 _INT = "integer"
 _STEP_PROPERTIES = {
     "duration_seconds": {"type": _INT, "minimum": 1, "maximum": MAX_STEP_SECONDS,
-                         "description": "Step length in seconds (e.g. 600 for 10 minutes)."},
+                         "description": "Step length in seconds (e.g. 600 for 10 minutes). Or use distance_meters."},
+    "distance_meters": {"type": _INT, "minimum": 1, "maximum": MAX_STEP_METERS[RIDE],
+                        "description": (f"Step length in metres (e.g. 800, or 5000 for 5 km); up to "
+                                        f"{MAX_STEP_METERS[RIDE] // 1000} km on a ride, "
+                                        f"{MAX_STEP_METERS[RUN] // 1000} km on a run. Or use duration_seconds.")},
     "watts": {"type": _INT, "minimum": 1, "maximum": MAX_WATTS,
-              "description": "Fixed power target in watts. Or use watts_low + watts_high."},
+              "description": "Ride: fixed power target in watts. Or use watts_low + watts_high."},
     "watts_low": {"type": _INT, "minimum": 1, "maximum": MAX_WATTS,
                   "description": "Lower end of a power range, or a ramp's starting watts."},
     "watts_high": {"type": _INT, "minimum": 1, "maximum": MAX_WATTS,
@@ -62,11 +78,18 @@ _STEP_PROPERTIES = {
     "ramp": {"type": "boolean",
              "description": "true: power changes steadily from watts_low to watts_high (can go down for a cool-down)."},
     "cadence": {"type": _INT, "minimum": MIN_CADENCE, "maximum": MAX_CADENCE,
-                "description": "Optional cadence target in rpm. Or use cadence_low + cadence_high."},
+                "description": "Ride: optional cadence target in rpm. Or use cadence_low + cadence_high."},
     "cadence_low": {"type": _INT, "minimum": MIN_CADENCE, "maximum": MAX_CADENCE,
                     "description": "Optional lower end of a cadence range in rpm."},
     "cadence_high": {"type": _INT, "minimum": MIN_CADENCE, "maximum": MAX_CADENCE,
                      "description": "Optional upper end of a cadence range in rpm."},
+    "pace_seconds_per_km": {"type": _INT, "minimum": MIN_PACE, "maximum": MAX_PACE,
+                            "description": ("Run: fixed pace in seconds per km (e.g. 300 for 5:00/km). Or use "
+                                            "pace_fast_seconds_per_km + pace_slow_seconds_per_km.")},
+    "pace_fast_seconds_per_km": {"type": _INT, "minimum": MIN_PACE, "maximum": MAX_PACE,
+                                 "description": "Run: faster end of a pace range, in seconds per km (e.g. 245 for 4:05/km)."},
+    "pace_slow_seconds_per_km": {"type": _INT, "minimum": MIN_PACE, "maximum": MAX_PACE,
+                                 "description": "Run: slower end of a pace range, in seconds per km (e.g. 250 for 4:10/km)."},
     "label": {"type": "string",
               "description": ("Optional short cue shown on the step, e.g. 'Warmup'. Letters only, no digits, and "
                               "no workout words intervals.icu acts on: press lap, ramp, freeride, pace, HR, "
@@ -75,7 +98,6 @@ _STEP_PROPERTIES = {
 _STEP_SCHEMA = {
     "type": "object",
     "properties": _STEP_PROPERTIES,
-    "required": ["duration_seconds"],
 }
 _REPEAT_SCHEMA = {
     "type": "object",
@@ -92,17 +114,29 @@ STEPS_SCHEMA = {
     "minItems": 1,
     "items": {"anyOf": [_STEP_SCHEMA, _REPEAT_SCHEMA]},
     "description": (
-        "The workout in order. Each item is a step {duration_seconds, watts | watts_low+watts_high "
-        "[+ ramp], optional cadence | cadence_low+cadence_high, optional label}, or a repeat block "
-        "{repeat: N, steps: [...]} (no nested repeats)."
+        "The workout in order. Each item is a step or a repeat block {repeat: N, steps: [...]} (no "
+        "nested repeats). A step has exactly one of duration_seconds or distance_meters, an optional "
+        "label, and a fixed target: on a ride watts | watts_low+watts_high [+ ramp], with optional "
+        "cadence | cadence_low+cadence_high; on a run pace_seconds_per_km | "
+        "pace_fast_seconds_per_km+pace_slow_seconds_per_km."
     ),
 }
 _NOTES_SCHEMA = {
     "type": ["string", "null"],
     "description": (
-        f"Optional text shown above the steps (up to {MAX_NOTES_LENGTH} characters), e.g. the purpose "
-        "of the session. Lines must not start with '-' or end with a repeat count like '3x'."
+        f"Text up to {MAX_NOTES_LENGTH} characters. On a ride or run: optional, shown above the steps, "
+        "e.g. the purpose of the session. On WeightTraining: required, the whole session as free text. "
+        "Lines must not start with '-' or end with a repeat count like '3x' (intervals.icu would read "
+        "them as steps); use '•' bullets or a numbered list."
     ),
+}
+_PLANNED_DURATION_SCHEMA = {
+    "type": [_INT, "null"], "minimum": 1, "maximum": MAX_PLANNED_MINUTES,
+    "description": "WeightTraining only: optional planned duration in minutes.",
+}
+_PLANNED_LOAD_SCHEMA = {
+    "type": [_INT, "null"], "minimum": 0, "maximum": MAX_PLANNED_LOAD,
+    "description": "WeightTraining only: optional planned training load.",
 }
 
 
@@ -130,29 +164,44 @@ def plan_workout_tool() -> Tool:
     return Tool(
         name="plan_workout",
         description=(
-            "Put an indoor (turbo trainer) cycling workout on the athlete's intervals.icu calendar for a "
-            "date: steps with duration and target watts (fixed, range or ramp), optional cadence, and "
-            "repeat blocks. Only call it for a workout the athlete has agreed to. intervals.icu works out "
-            "the duration and training load. If the date already has a planned workout, nothing is "
-            "created and the existing one is shown: change it with update_planned_workout, or pass "
-            "add_another=true to plan a second workout that day."
+            "Put a workout on the athlete's intervals.icu calendar for a date. sport Ride (default, an "
+            "indoor turbo session unless indoor=false): steps with a duration or distance and target "
+            "watts (fixed, range or ramp), optional cadence. sport Run (outdoor unless indoor=true for a "
+            "treadmill): steps with a duration or distance and a target pace (fixed or range). Repeat "
+            "blocks for both. sport WeightTraining: a gym session as free text in notes, no steps, with "
+            "optional planned_duration_minutes and planned_load. Targets must be absolute: work them out "
+            "from the athlete's FTP or threshold pace and pass fixed watts or pace; relative targets "
+            "(% FTP, % pace, HR, zones) aren't accepted. Only call it for a workout the athlete has "
+            "agreed to. For rides and runs intervals.icu works out the duration and training load. If "
+            "the date already has a planned workout of any sport, nothing is created and the existing "
+            "one is shown: change it with update_planned_workout, or pass add_another=true to plan "
+            "another workout that day."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "date": {"type": "string", "description": "Local date YYYY-MM-DD."},
                 "name": {"type": "string", "description": f"Workout title (one line, up to {MAX_NAME_LENGTH} characters)."},
-                "steps": STEPS_SCHEMA,
+                "sport": {"type": ["string", "null"], "enum": [*SPORTS, None],
+                          "description": "Ride (default), Run or WeightTraining (gym)."},
+                "indoor": {"type": ["boolean", "null"],
+                           "description": ("Ride or Run: true for a turbo trainer or treadmill. Defaults to "
+                                           "true for Ride, false for Run.")},
+                "steps": {**STEPS_SCHEMA, "type": ["array", "null"],
+                          "description": "Required for Ride and Run, not accepted for WeightTraining. "
+                                         + STEPS_SCHEMA["description"]},
                 "notes": _NOTES_SCHEMA,
+                "planned_duration_minutes": _PLANNED_DURATION_SCHEMA,
+                "planned_load": _PLANNED_LOAD_SCHEMA,
                 "add_another": {
                     "type": ["boolean", "null"],
                     "description": "true: create it even if the date already has a planned workout. Default false.",
                 },
             },
-            "required": ["date", "name", "steps"],
+            "required": ["date", "name"],
         },
         annotations=ToolAnnotations(
-            title="Plan a turbo workout", readOnlyHint=False, destructiveHint=False,
+            title="Plan a workout", readOnlyHint=False, destructiveHint=False,
             idempotentHint=False, openWorldHint=True,
         ),
     )
@@ -163,9 +212,9 @@ def get_planned_workouts_tool() -> Tool:
         name="get_planned_workouts",
         description=(
             "Read the planned workouts on the athlete's intervals.icu calendar for a date or a date "
-            f"range (up to {MAX_RANGE_DAYS} days): id, name, sport, duration, training load and each "
-            "step with its target in watts and cadence. Use it before planning a day and to check a "
-            "workout after planning or changing it."
+            f"range (up to {MAX_RANGE_DAYS} days): id, name, sport, duration, training load, notes and "
+            "each step with its duration or distance and its target (watts and cadence, or pace as "
+            "m:ss/km). Use it before planning a day and to check a workout after planning or changing it."
         ),
         inputSchema={
             "type": "object",
@@ -188,9 +237,11 @@ def update_planned_workout_tool() -> Tool:
         description=(
             "Change a planned workout on the athlete's intervals.icu calendar by its id (from "
             "get_planned_workouts or plan_workout): move it to another date, rename it, or replace its "
-            "steps. Only for workouts the athlete has agreed to change. Giving steps replaces the whole "
-            "structure and the notes above it: pass notes again to keep them. Steps can only be replaced "
-            "on cycling workouts."
+            "steps. Only for workouts the athlete has agreed to change. Steps can be replaced on rides "
+            "(watts) and runs (pace), using the workout's own sport, which can't be changed; giving steps "
+            "replaces the whole structure and the notes above it, so pass notes again to keep them. On a "
+            "WeightTraining (gym) session, notes, planned_duration_minutes and planned_load can be "
+            "changed on their own. Targets must be absolute, as for plan_workout."
         ),
         inputSchema={
             "type": "object",
@@ -200,7 +251,10 @@ def update_planned_workout_tool() -> Tool:
                 "name": {"type": ["string", "null"], "description": "New title."},
                 "steps": {**STEPS_SCHEMA, "type": ["array", "null"],
                           "description": "New steps, replacing the old ones. " + STEPS_SCHEMA["description"]},
-                "notes": {**_NOTES_SCHEMA, "description": "New notes; only together with steps. " + _NOTES_SCHEMA["description"]},
+                "notes": {**_NOTES_SCHEMA, "description": ("New notes; on a ride or run only together with "
+                                                           "steps. " + _NOTES_SCHEMA["description"])},
+                "planned_duration_minutes": _PLANNED_DURATION_SCHEMA,
+                "planned_load": _PLANNED_LOAD_SCHEMA,
             },
             "required": ["workout_id"],
         },
@@ -245,6 +299,13 @@ def format_event(event: dict) -> str:
 
     doc = event.get("workout_doc")
     notes = doc.get("description") if isinstance(doc, dict) else None
+    if event.get("type") == GYM:
+        # The notes are the whole session: show them in full.
+        notes = str(event.get("description") or notes or "").strip()
+        if notes:
+            lines.append("   Notes:")
+            lines += ["     " + line for line in notes.splitlines()]
+        return "\n".join(lines)
     if notes:
         notes = str(notes).strip()
         lines.append("   Notes: " + (notes if len(notes) <= 300 else notes[:300] + "…"))
@@ -265,10 +326,68 @@ def _http_error(e: httpx.HTTPStatusError) -> str:
 
 
 def _unparsed_warning(event: dict) -> str:
-    if has_steps(event):
+    if has_steps(event) or event.get("type") == GYM:
         return ""
-    return ("\n\n⚠️ intervals.icu didn't return any structured steps for this workout, so it may not have "
-            "understood them. Check it with get_planned_workouts.")
+    warning = ("\n\n⚠️ intervals.icu didn't return any structured steps for this workout, so it may not have "
+               "understood them. Check it with get_planned_workouts.")
+    if STEP_SPORTS.get(event.get("type")) == RUN:
+        # Forum reports (not the API spec): absolute-pace steps don't show or sync
+        # while the athlete has no threshold pace in their Run settings.
+        warning += (" Pace steps may also not show until the athlete sets a threshold pace in their "
+                    "intervals.icu Run settings.")
+    return warning
+
+
+def _optional_int(value: Any, low: int, high: int, field: str) -> Optional[int]:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+        raise WorkoutError(f"{field} must be a whole number from {low} to {high}, got {value!r}")
+    return value
+
+
+def _gym_notes(notes: Any) -> str:
+    notes = check_notes(notes)
+    if not notes:
+        raise WorkoutError("notes are required for a WeightTraining session: describe the session as free text")
+    return notes
+
+
+def _new_workout(arguments: dict, date: str, name: str) -> dict:
+    """The event plan_workout creates, checked per sport."""
+    sport = arguments.get("sport") or RIDE
+    if sport not in SPORTS:
+        raise WorkoutError(f"sport must be one of {', '.join(SPORTS)}, got {sport!r}")
+    steps, notes, indoor = arguments.get("steps"), arguments.get("notes"), arguments.get("indoor")
+    minutes = _optional_int(arguments.get("planned_duration_minutes"), 1, MAX_PLANNED_MINUTES,
+                            "planned_duration_minutes")
+    load = _optional_int(arguments.get("planned_load"), 0, MAX_PLANNED_LOAD, "planned_load")
+    event = {"category": "WORKOUT", "type": sport, "name": name, "start_date_local": f"{date}T00:00:00"}
+
+    if sport == GYM:
+        if steps is not None:
+            raise WorkoutError("a WeightTraining session takes no steps; describe the session in notes")
+        if indoor is not None:
+            raise WorkoutError("indoor is only for Ride and Run")
+        event["description"] = _gym_notes(notes)
+        if minutes is not None:
+            event["moving_time"] = minutes * 60
+        if load is not None:
+            event["icu_training_load"] = load
+        return event
+
+    if minutes is not None or load is not None:
+        raise WorkoutError("planned_duration_minutes and planned_load are only for WeightTraining; "
+                           "for rides and runs intervals.icu works them out from the steps")
+    if indoor is None:
+        indoor = DEFAULT_INDOOR[sport]
+    if not isinstance(indoor, bool):
+        raise WorkoutError("indoor must be true or false")
+    event["indoor"] = indoor
+    event["description"] = build_description(steps, notes, sport)[0]
+    if sport == RUN:
+        event["target"] = "PACE"  # devices follow the pace, not HR or power
+    return event
 
 
 def _error(e: Exception, action: str) -> list[TextContent]:
@@ -309,7 +428,7 @@ async def plan_workout_handler(arguments: dict, intervals) -> list[TextContent]:
     try:
         date = _parse_date(arguments.get("date"), "date")
         name = check_name(arguments.get("name"))
-        description, _ = build_description(arguments.get("steps"), arguments.get("notes"))
+        event = _new_workout(arguments, date, name)
         add_another = arguments.get("add_another") or False
         if not isinstance(add_another, bool):
             raise WorkoutError("add_another must be true or false")
@@ -325,7 +444,6 @@ async def plan_workout_handler(arguments: dict, intervals) -> list[TextContent]:
                         "workout on the same day, call plan_workout again with add_another=true."
                     )
 
-            event = {**NEW_WORKOUT, "name": name, "start_date_local": f"{date}T00:00:00", "description": description}
             try:
                 saved = await intervals.create_event(event)
             except httpx.TimeoutException:
@@ -354,21 +472,39 @@ async def update_planned_workout_handler(arguments: dict, intervals) -> list[Tex
         name = arguments.get("name")
         name = None if name is None else check_name(name)
         steps, notes = arguments.get("steps"), arguments.get("notes")
-        if notes is not None and steps is None:
-            raise WorkoutError("notes can only be changed together with steps (giving steps replaces both)")
-        description = None if steps is None else build_description(steps, notes)[0]
-        if date is None and name is None and description is None:
-            raise WorkoutError("give at least one of date, name or steps to change")
+        check_notes(notes)
+        minutes = _optional_int(arguments.get("planned_duration_minutes"), 1, MAX_PLANNED_MINUTES,
+                                "planned_duration_minutes")
+        load = _optional_int(arguments.get("planned_load"), 0, MAX_PLANNED_LOAD, "planned_load")
+        if all(v is None for v in (date, name, steps, notes, minutes, load)):
+            raise WorkoutError("give at least one of date, name, steps, notes, planned_duration_minutes "
+                               "or planned_load to change")
 
         async with _write_lock():
             current = await intervals.get_event(workout_id)
             if current is None or current.get("category") != "WORKOUT":
                 return _text(f"❌ No planned workout with id {workout_id}. Find it with get_planned_workouts.")
-            if description is not None and current.get("type") not in CYCLING_TYPES:
-                return _text(
-                    f"❌ Workout {workout_id} is a {current.get('type') or 'non-cycling'} workout; "
-                    "only cycling workouts' steps can be replaced. Nothing was changed."
-                )
+            kind = current.get("type")
+            is_gym = kind == GYM
+            description = None
+            # Checked against the workout's own sport, so nothing is sent if they don't fit.
+            if steps is not None:
+                if is_gym:
+                    raise WorkoutError("a WeightTraining session has no steps; change its notes instead")
+                if kind not in STEP_SPORTS:
+                    return _text(
+                        f"❌ Workout {workout_id} is a {kind or 'unknown'} workout; steps can only be replaced "
+                        "on rides and runs. Nothing was changed."
+                    )
+                description = build_description(steps, notes, STEP_SPORTS[kind])[0]
+            elif notes is not None:
+                if not is_gym:
+                    raise WorkoutError("on a ride or run, notes can only be changed together with steps "
+                                       "(giving steps replaces both)")
+                description = _gym_notes(notes)
+            if (minutes is not None or load is not None) and not is_gym:
+                raise WorkoutError("planned_duration_minutes and planned_load are only for WeightTraining; "
+                                   "for rides and runs intervals.icu works them out from the steps")
 
             start = str(current.get("start_date_local") or "")
             if date is not None:
@@ -385,11 +521,19 @@ async def update_planned_workout_handler(arguments: dict, intervals) -> list[Tex
             }
             if current.get("indoor") is not None:
                 update["indoor"] = current["indoor"]
+            if is_gym:
+                # Not worked out from steps, so send them back as well, changed or not.
+                planned_time = minutes * 60 if minutes is not None else current.get("moving_time")
+                planned_load = load if load is not None else current.get("icu_training_load")
+                if planned_time is not None:
+                    update["moving_time"] = planned_time
+                if planned_load is not None:
+                    update["icu_training_load"] = planned_load
 
             saved = await intervals.update_event(workout_id, update)
             if saved is None:
                 return _text(f"❌ No planned workout with id {workout_id}. Find it with get_planned_workouts.")
-        warning = _unparsed_warning(saved) if description is not None else ""
+        warning = _unparsed_warning(saved) if steps is not None else ""
         return _text(f"✅ Updated on intervals.icu:\n\n{format_event(saved)}{warning}")
     except Exception as e:
         return _error(e, "updating the planned workout")

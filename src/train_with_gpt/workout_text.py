@@ -1,4 +1,4 @@
-"""Planned cycling workouts: structured steps <-> intervals.icu's workout text.
+"""Planned ride and run workouts: structured steps <-> intervals.icu's workout text.
 
 intervals.icu only accepts a workout's structure as text in the event's
 `description` (its workout-builder syntax; posting `workout_doc` directly isn't
@@ -10,7 +10,10 @@ Syntax used (intervals.icu "Workout Builder Syntax Quick Guide"):
     - Warmup 10m ramp 120-200w 90rpm      one step per "-" line
     4x                                    repeat block, blank line before and after
     - 8m 250w 90-95rpm
-Nested repeats are not supported by intervals.icu.
+    - 800mtr 4:05/km-4:10/km Pace         distance in mtr/km; absolute pace
+Nested repeats are not supported by intervals.icu. Targets are always absolute
+(watts for rides, pace for runs), worked out by the coach from the athlete's
+thresholds, so what's agreed is what lands on the calendar.
 """
 
 import re
@@ -25,6 +28,8 @@ MAX_STEPS = 60
 MAX_LABEL_LENGTH = 40
 MAX_NAME_LENGTH = 100
 MAX_NOTES_LENGTH = 2000
+MIN_PACE, MAX_PACE = 120, 900  # seconds per km: 2:00/km to 15:00/km
+MAX_STEP_METERS = {"Ride": 100_000, "Run": 50_000}
 
 # Letters, spaces and light punctuation only: digits, % or ^ in a cue could be
 # read by intervals.icu as a duration, target or timed prompt.
@@ -39,8 +44,15 @@ _RESERVED_LABEL_RE = re.compile(
 _STEP_LINE_RE = re.compile(r"^\s*-")
 _REPEAT_LINE_RE = re.compile(r"\d+\s*x\s*$", re.IGNORECASE)
 
-STEP_FIELDS = ("duration_seconds", "watts", "watts_low", "watts_high", "ramp",
-               "cadence", "cadence_low", "cadence_high", "label")
+RIDE, RUN = "Ride", "Run"
+_COMMON_FIELDS = ("duration_seconds", "distance_meters", "label")
+_TARGET_FIELDS = {
+    RIDE: ("watts", "watts_low", "watts_high", "ramp", "cadence", "cadence_low", "cadence_high"),
+    RUN: ("pace_seconds_per_km", "pace_fast_seconds_per_km", "pace_slow_seconds_per_km"),
+}
+STEP_FIELDS = (*_COMMON_FIELDS, *_TARGET_FIELDS[RIDE], *_TARGET_FIELDS[RUN])
+# Field names that look like a relative target (% FTP, % pace, HR, zones, MMP).
+_RELATIVE_FIELD_RE = re.compile(r"percent|pct|ftp|zone|hr|lthr|mmp|threshold|%", re.IGNORECASE)
 
 
 class WorkoutError(ValueError):
@@ -65,16 +77,40 @@ def format_duration(seconds: int) -> str:
     return "".join(parts) or "0s"
 
 
-def _step_line(step: Any, where: str) -> tuple[str, int]:
-    """One validated step as a workout-builder line, and its duration."""
-    if not isinstance(step, dict):
-        raise WorkoutError(f"{where}: each step must be an object")
-    unknown = set(step) - set(STEP_FIELDS)
-    if unknown:
-        raise WorkoutError(f"{where}: unknown field(s) {', '.join(sorted(unknown))}")
+def format_distance(meters: int) -> str:
+    """Metres in workout-builder form: 5000 -> 5km, 800 -> 800mtr ('m' means minutes)."""
+    return f"{meters // 1000}km" if meters % 1000 == 0 else f"{meters}mtr"
 
-    seconds = _int_in(step.get("duration_seconds"), 1, MAX_STEP_SECONDS, where, "duration_seconds")
 
+def format_pace(seconds_per_km: float) -> str:
+    """Seconds per km as m:ss/km: 245 -> 4:05/km."""
+    total = int(round(seconds_per_km))
+    return f"{total // 60}:{total % 60:02d}/km"
+
+
+def _check_fields(step: dict, sport: str, where: str) -> None:
+    unknown = set(step) - set(_COMMON_FIELDS) - set(_TARGET_FIELDS[sport])
+    if not unknown:
+        return
+    other = RUN if sport == RIDE else RIDE
+    wrong_sport = sorted(unknown & set(_TARGET_FIELDS[other]))
+    if wrong_sport:
+        wanted = "fixed watts" if sport == RIDE else "a fixed pace (pace_seconds_per_km)"
+        raise WorkoutError(
+            f"{where}: {', '.join(wrong_sport)} {'is' if len(wrong_sport) == 1 else 'are'} for "
+            f"{other.lower()}s; a {sport.lower()} step takes {wanted}"
+        )
+    relative = sorted(f for f in unknown if _RELATIVE_FIELD_RE.search(f))
+    if relative:
+        wanted = "watts" if sport == RIDE else "pace"
+        raise WorkoutError(
+            f"{where}: {', '.join(relative)} looks like a relative target; only absolute {wanted} is accepted. "
+            f"Work the {wanted} out from the athlete's thresholds and pass the fixed numbers"
+        )
+    raise WorkoutError(f"{where}: unknown field(s) {', '.join(sorted(unknown))}")
+
+
+def _ride_target(step: dict, where: str) -> str:
     watts, low, high = step.get("watts"), step.get("watts_low"), step.get("watts_high")
     ramp = step.get("ramp") or False
     if not isinstance(ramp, bool):
@@ -84,55 +120,109 @@ def _step_line(step: Any, where: str) -> tuple[str, int]:
     if watts is not None:
         if ramp:
             raise WorkoutError(f"{where}: a ramp needs watts_low (start) and watts_high (end)")
-        target = f"{_int_in(watts, 1, MAX_WATTS, where, 'watts')}w"
-    elif low is not None and high is not None:
+        return f"{_int_in(watts, 1, MAX_WATTS, where, 'watts')}w"
+    if low is not None and high is not None:
         low = _int_in(low, 1, MAX_WATTS, where, "watts_low")
         high = _int_in(high, 1, MAX_WATTS, where, "watts_high")
         if ramp:
             if low == high:
                 raise WorkoutError(f"{where}: a ramp needs different start and end watts")
-            target = f"ramp {low}-{high}w"  # may go down, e.g. a cool-down ramp
-        else:
-            if low >= high:
-                raise WorkoutError(f"{where}: watts_low must be below watts_high")
-            target = f"{low}-{high}w"
-    else:
-        raise WorkoutError(f"{where}: give a power target: watts, or watts_low and watts_high")
+            return f"ramp {low}-{high}w"  # may go down, e.g. a cool-down ramp
+        if low >= high:
+            raise WorkoutError(f"{where}: watts_low must be below watts_high")
+        return f"{low}-{high}w"
+    raise WorkoutError(f"{where}: give a power target: watts, or watts_low and watts_high")
 
-    parts = []
-    label = step.get("label")
-    if label is not None:
-        if not isinstance(label, str) or not label.strip():
-            raise WorkoutError(f"{where}: label must be non-empty text")
-        label = label.strip()
-        if len(label) > MAX_LABEL_LENGTH or not _LABEL_RE.match(label):
-            raise WorkoutError(
-                f"{where}: label must be up to {MAX_LABEL_LENGTH} letters, spaces and simple punctuation, "
-                "with no digits, % or ^ (intervals.icu would read those as part of the step)"
-            )
-        reserved = _RESERVED_LABEL_RE.search(label)
-        if reserved:
-            raise WorkoutError(
-                f"{where}: label contains {reserved.group(0)!r}, a reserved workout word that intervals.icu "
-                "would act on (e.g. 'press lap' waits for the lap button); choose other words"
-            )
-        parts.append(label)
-    parts += [format_duration(seconds), target]
 
+def _run_target(step: dict, where: str) -> str:
+    pace = step.get("pace_seconds_per_km")
+    fast, slow = step.get("pace_fast_seconds_per_km"), step.get("pace_slow_seconds_per_km")
+    if pace is not None and (fast is not None or slow is not None):
+        raise WorkoutError(
+            f"{where}: give either pace_seconds_per_km, or pace_fast_seconds_per_km and "
+            "pace_slow_seconds_per_km, not both"
+        )
+    if pace is not None:
+        pace = _int_in(pace, MIN_PACE, MAX_PACE, where, "pace_seconds_per_km")
+        return f"{format_pace(pace)} Pace"
+    if fast is not None and slow is not None:
+        fast = _int_in(fast, MIN_PACE, MAX_PACE, where, "pace_fast_seconds_per_km")
+        slow = _int_in(slow, MIN_PACE, MAX_PACE, where, "pace_slow_seconds_per_km")
+        if fast >= slow:
+            raise WorkoutError(
+                f"{where}: pace_fast_seconds_per_km must be below pace_slow_seconds_per_km "
+                "(fewer seconds per km is faster)"
+            )
+        # The unit on both ends, as in the syntax guide's `3:00/100m-4:00/100m Pace`.
+        return f"{format_pace(fast)}-{format_pace(slow)} Pace"
+    raise WorkoutError(
+        f"{where}: give a pace target: pace_seconds_per_km, or pace_fast_seconds_per_km and "
+        "pace_slow_seconds_per_km"
+    )
+
+
+def _cadence(step: dict, where: str) -> Optional[str]:
     cadence, c_low, c_high = step.get("cadence"), step.get("cadence_low"), step.get("cadence_high")
     if cadence is not None and (c_low is not None or c_high is not None):
         raise WorkoutError(f"{where}: give either cadence, or cadence_low and cadence_high, not both")
     if cadence is not None:
-        parts.append(f"{_int_in(cadence, MIN_CADENCE, MAX_CADENCE, where, 'cadence')}rpm")
-    elif c_low is not None or c_high is not None:
+        return f"{_int_in(cadence, MIN_CADENCE, MAX_CADENCE, where, 'cadence')}rpm"
+    if c_low is not None or c_high is not None:
         if c_low is None or c_high is None:
             raise WorkoutError(f"{where}: a cadence range needs both cadence_low and cadence_high")
         c_low = _int_in(c_low, MIN_CADENCE, MAX_CADENCE, where, "cadence_low")
         c_high = _int_in(c_high, MIN_CADENCE, MAX_CADENCE, where, "cadence_high")
         if c_low >= c_high:
             raise WorkoutError(f"{where}: cadence_low must be below cadence_high")
-        parts.append(f"{c_low}-{c_high}rpm")
+        return f"{c_low}-{c_high}rpm"
+    return None
 
+
+def _label(step: dict, where: str) -> Optional[str]:
+    label = step.get("label")
+    if label is None:
+        return None
+    if not isinstance(label, str) or not label.strip():
+        raise WorkoutError(f"{where}: label must be non-empty text")
+    label = label.strip()
+    if len(label) > MAX_LABEL_LENGTH or not _LABEL_RE.match(label):
+        raise WorkoutError(
+            f"{where}: label must be up to {MAX_LABEL_LENGTH} letters, spaces and simple punctuation, "
+            "with no digits, % or ^ (intervals.icu would read those as part of the step)"
+        )
+    reserved = _RESERVED_LABEL_RE.search(label)
+    if reserved:
+        raise WorkoutError(
+            f"{where}: label contains {reserved.group(0)!r}, a reserved workout word that intervals.icu "
+            "would act on (e.g. 'press lap' waits for the lap button); choose other words"
+        )
+    return label
+
+
+def _length(step: dict, sport: str, where: str) -> tuple[str, int]:
+    """The step's duration or distance as workout text, and its seconds (0 for a distance)."""
+    seconds, meters = step.get("duration_seconds"), step.get("distance_meters")
+    if (seconds is None) == (meters is None):
+        raise WorkoutError(f"{where}: give exactly one of duration_seconds or distance_meters")
+    if seconds is not None:
+        seconds = _int_in(seconds, 1, MAX_STEP_SECONDS, where, "duration_seconds")
+        return format_duration(seconds), seconds
+    meters = _int_in(meters, 1, MAX_STEP_METERS[sport], where, "distance_meters")
+    return format_distance(meters), 0
+
+
+def _step_line(step: Any, sport: str, where: str) -> tuple[str, int]:
+    """One validated step as a workout-builder line, and its timed seconds."""
+    if not isinstance(step, dict):
+        raise WorkoutError(f"{where}: each step must be an object")
+    _check_fields(step, sport, where)
+    length, seconds = _length(step, sport, where)
+    target = _ride_target(step, where) if sport == RIDE else _run_target(step, where)
+    parts = [p for p in (_label(step, where), length, target) if p]
+    if sport == RIDE:
+        cadence = _cadence(step, where)
+        if cadence:
+            parts.append(cadence)
     return "- " + " ".join(parts), seconds
 
 
@@ -144,9 +234,12 @@ def _check_count(items: Any, where: str) -> list:
     return items
 
 
-def render_steps(steps: Any) -> tuple[list[str], int]:
+def render_steps(steps: Any, sport: str = RIDE) -> tuple[list[str], int]:
     """Validated steps as workout-builder lines (with blank lines around repeat
-    blocks, as intervals.icu requires), and the total duration in seconds."""
+    blocks, as intervals.icu requires), and the total of the timed steps in
+    seconds. `sport` is RIDE (watts, cadence) or RUN (pace)."""
+    if sport not in _TARGET_FIELDS:
+        raise ValueError(f"unsupported sport {sport!r}")
     lines: list[str] = []
     total = 0
     for i, item in enumerate(_check_count(steps, "steps")):
@@ -161,7 +254,7 @@ def render_steps(steps: Any) -> tuple[list[str], int]:
                 inner_where = f"{where}.steps[{j}]"
                 if isinstance(inner, dict) and ("repeat" in inner or "steps" in inner):
                     raise WorkoutError(f"{inner_where}: repeats can't be nested (intervals.icu doesn't support it)")
-                line, seconds = _step_line(inner, inner_where)
+                line, seconds = _step_line(inner, sport, inner_where)
                 block.append(line)
                 block_seconds += seconds
             if lines and lines[-1] != "":
@@ -169,14 +262,14 @@ def render_steps(steps: Any) -> tuple[list[str], int]:
             lines += [f"{times}x", *block, ""]
             total += times * block_seconds
         else:
-            line, seconds = _step_line(item, where)
+            line, seconds = _step_line(item, sport, where)
             lines.append(line)
             total += seconds
     while lines and lines[-1] == "":
         lines.pop()
     if total > MAX_TOTAL_SECONDS:
         raise WorkoutError(
-            f"the workout lasts {format_duration(total)}; the maximum is {format_duration(MAX_TOTAL_SECONDS)}"
+            f"the timed steps last {format_duration(total)}; the maximum is {format_duration(MAX_TOTAL_SECONDS)}"
         )
     return lines, total
 
@@ -211,9 +304,9 @@ def check_notes(notes: Any) -> Optional[str]:
     return notes
 
 
-def build_description(steps: Any, notes: Any = None) -> tuple[str, int]:
+def build_description(steps: Any, notes: Any = None, sport: str = RIDE) -> tuple[str, int]:
     """The event description intervals.icu parses: notes, a blank line, the steps."""
-    lines, total = render_steps(steps)
+    lines, total = render_steps(steps, sport)
     notes = check_notes(notes)
     text = "\n".join(lines)
     return (f"{notes}\n\n{text}" if notes else text), total
@@ -257,6 +350,28 @@ def _target(target: Any, default_unit: str = "", ramp: bool = False) -> Optional
     return span + _UNIT_LABELS.get(units.lower(), f" {units}" if units else "")
 
 
+def _distance_text(meters: Any) -> str:
+    """A parsed step's distance: 800 -> '800 m', 5000 -> '5 km'."""
+    if isinstance(meters, (int, float)) and not isinstance(meters, bool) and meters > 0 and meters % 1000 == 0:
+        return f"{_number(meters / 1000)} km"
+    return f"{_number(meters)} m"
+
+
+def _resolved_pace(target: Any) -> Optional[str]:
+    """A pace resolved to m/s (resolve=true) as m:ss/km, faster end first."""
+    if not isinstance(target, dict):
+        return None
+    speeds = [target.get(k) for k in ("start", "end")]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in speeds):
+        speeds = [target.get("value")]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in speeds):
+        return None
+    paces = sorted({round(1000 / v) for v in speeds})
+    if len(paces) == 1:
+        return format_pace(paces[0])
+    return f"{format_pace(paces[0]).removesuffix('/km')}-{format_pace(paces[1])}"
+
+
 def _step_text(step: dict) -> str:
     parts = []
     if step.get("text"):
@@ -264,7 +379,7 @@ def _step_text(step: dict) -> str:
     if step.get("duration") is not None:
         parts.append(format_duration(step["duration"]))
     elif step.get("distance") is not None:
-        parts.append(f"{_number(step['distance'])} m")
+        parts.append(_distance_text(step["distance"]))
     if step.get("freeride"):
         parts.append("free ride")
     else:
@@ -273,10 +388,13 @@ def _step_text(step: dict) -> str:
         power = _target(step.get("_power"), "w", ramp) or _target(step.get("power"), ramp=ramp)
         if power:
             parts.append(("ramp " if ramp else "") + power)
-        for key in ("hr", "pace"):
-            other = _target(step.get(key))
-            if other:
-                parts.append(other)
+        hr = _target(step.get("hr"))
+        if hr:
+            parts.append(hr)
+        # `_pace` is present with resolve=true: the target converted to m/s.
+        pace = _resolved_pace(step.get("_pace")) or _target(step.get("pace"))
+        if pace:
+            parts.append(pace)
     cadence = _target(step.get("cadence"), "rpm")
     if cadence:
         parts.append(cadence)
